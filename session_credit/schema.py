@@ -39,6 +39,7 @@ TYPES = frozenset(
         "vault",
         "deposit",
         "redeem",
+        "release",
     }
 )
 ZERO_CID = "0x" + ("0" * 64)
@@ -74,11 +75,12 @@ MARKET_KEYS = frozenset(
 )
 SUPPLY_KEYS = frozenset({"market", "amount"})
 WITHDRAW_KEYS = frozenset({"market", "shares"})
-JOB_KEYS = frozenset({"model", "max_latency_ms", "flops", "confidential", "budget"})
+JOB_KEYS = frozenset({"model", "max_latency_ms", "flops", "confidential", "budget", "borrower"})
 BORROW_KEYS = frozenset({"market", "job", "fee", "member"})
 VAULT_KEYS = frozenset()
 DEPOSIT_KEYS = frozenset({"vault", "amount"})
 REDEEM_KEYS = frozenset({"vault", "shares"})
+RELEASE_KEYS = frozenset({"job"})
 
 
 class SchemaError(ValueError):
@@ -196,6 +198,7 @@ def validate_body(kind: str, body: Any) -> dict[str, Any]:
         "vault": VAULT_KEYS,
         "deposit": DEPOSIT_KEYS,
         "redeem": REDEEM_KEYS,
+        "release": RELEASE_KEYS,
     }[kind]
     if set(body) != expected:
         raise SchemaError(f"{kind} fields must be exactly {sorted(expected)}")
@@ -228,6 +231,8 @@ def validate_body(kind: str, body: Any) -> dict[str, Any]:
         _bps(body["charge_bps"], "charge_bps", 0, 10_000)
         _positive_int(body["repay_window_ms"], "repay_window_ms")
         _positive_int(body["draw_window_ms"], "draw_window_ms")
+        if body["repay_window_ms"] < body["draw_window_ms"]:
+            raise SchemaError("repay_window_ms is shorter than draw_window_ms")
         if type(body["guild"]) is not bool:
             raise SchemaError("guild must be a boolean")
         _did(body["curator"], "curator")
@@ -244,6 +249,7 @@ def validate_body(kind: str, body: Any) -> dict[str, Any]:
         if type(body["confidential"]) is not bool:
             raise SchemaError("confidential must be a boolean")
         _positive_amount(body["budget"], "budget")
+        _did(body["borrower"], "borrower")
     elif kind == "borrow":
         _cid(body["market"], "market")
         _cid(body["job"], "job")
@@ -257,6 +263,8 @@ def validate_body(kind: str, body: Any) -> dict[str, Any]:
     elif kind == "redeem":
         _cid(body["vault"], "vault")
         _positive_amount(body["shares"], "shares")
+    elif kind == "release":
+        _cid(body["job"], "job")
     else:
         _cid(body["loan"], "loan")
         _cid(body["job"], "job")

@@ -67,6 +67,18 @@ class FakeChain:
         self._liquid[did] = self._liquid.get(did, 0) + amount
         return amount
 
+    def release_escrow_amount(self, key_id: str, did: str, amount: int) -> None:
+        """Move part of an escrow to a liquid account. All-or-nothing."""
+        if type(amount) is not int or isinstance(amount, bool) or amount <= 0:
+            raise ValueError("amount must be a positive integer")
+        if not isinstance(did, str) or did == "" or not isinstance(key_id, str) or key_id == "":
+            raise ValueError("did and key_id are required")
+        held = self._escrow.get(key_id, 0)
+        if held < amount:
+            raise ValueError("escrow is short")
+        self._escrow[key_id] = held - amount
+        self._liquid[did] = self._liquid.get(did, 0) + amount
+
     def void_escrow(self, key_id: str) -> int:
         """Drop an escrow without crediting anyone. Used when a draw is a loss."""
         if not isinstance(key_id, str) or key_id == "":

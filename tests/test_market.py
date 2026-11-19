@@ -7,7 +7,7 @@ import os
 import pytest
 
 from session_credit.fakechain import FakeChain
-from session_credit.market import Book, MarketError
+from session_credit.market import VIRTUAL_SHARES, Book, MarketError
 from session_credit.schema import ZERO_CID, sign
 
 TS = 1_700_000_000
@@ -44,13 +44,14 @@ def market_body(model: str = MODEL_A, *, guild: bool = False, curator: str, **ov
     return body
 
 
-def job_body(model: str = MODEL_A, budget: str = "100") -> dict:
+def job_body(model: str = MODEL_A, budget: str = "100", *, borrower: str) -> dict:
     return {
         "model": model,
         "max_latency_ms": 2000,
         "flops": 1000,
         "confidential": False,
         "budget": budget,
+        "borrower": borrower,
     }
 
 
@@ -98,8 +99,21 @@ class World:
         self.book.apply(env)
         return env
 
-    def job(self, budget: str = "100", model: str = MODEL_A, ts: int = TS) -> dict:
-        env = self.sign("job", job_body(model, budget), self.payer, ts)
+    def job(
+        self,
+        budget: str = "100",
+        model: str = MODEL_A,
+        ts: int = TS,
+        *,
+        payer: bytes | None = None,
+        borrower: str | None = None,
+        fund: bool = True,
+    ) -> dict:
+        who = self.payer if payer is None else payer
+        if fund:
+            self.chain.credit(did_of(who), budget)
+        body = job_body(model, budget, borrower=self.borrower_did if borrower is None else borrower)
+        env = self.sign("job", body, who, ts)
         self.book.apply(env)
         return env
 
@@ -136,7 +150,7 @@ def test_later_supplier_receives_fewer_shares_after_a_charge():
     world.fund(world.payer, "200")
     market = world.open_market(charge_bps=10_000, lltv_bps=10_000)
     world.supply(market, "100")
-    assert world.book.markets[market["cid"]].shares[world.supplier_did] == 100
+    assert world.book.markets[market["cid"]].shares[world.supplier_did] == 100 * VIRTUAL_SHARES
     job = world.job(budget="200")
     borrowed = world.borrow(market, job, "100", ts=TS + 1)
     world.book.pay(borrowed["cid"], request_for("100"), world.miner_did, TS + 2)
@@ -157,7 +171,7 @@ def test_later_supplier_receives_fewer_shares_after_a_charge():
     minted_before = world.book.markets[market["cid"]].total_shares
     world.supply(market, "100", raw=other, ts=TS + 5)
     minted = world.book.markets[market["cid"]].total_shares - minted_before
-    assert minted < 100
+    assert minted < 100 * VIRTUAL_SHARES
     assert world.book.markets[market["cid"]].shares[did_of(other)] == minted
 
 
@@ -171,12 +185,12 @@ def test_withdraw_cannot_take_borrowed_principal():
     row = world.book.markets[market["cid"]]
     idle, outstanding, shares, liquid = row.idle, row.outstanding, row.shares[world.supplier_did], world.chain.balance(world.supplier_did)
     with pytest.raises(MarketError):
-        world.book.apply(world.sign("withdraw", {"market": market["cid"], "shares": "50"}, world.supplier, TS + 2))
+        world.book.apply(world.sign("withdraw", {"market": market["cid"], "shares": str(50 * VIRTUAL_SHARES)}, world.supplier, TS + 2))
     assert row.idle == idle
     assert row.outstanding == outstanding
     assert row.shares[world.supplier_did] == shares
     assert world.chain.balance(world.supplier_did) == liquid
-    world.book.apply(world.sign("withdraw", {"market": market["cid"], "shares": "40"}, world.supplier, TS + 3))
+    world.book.apply(world.sign("withdraw", {"market": market["cid"], "shares": str(40 * VIRTUAL_SHARES)}, world.supplier, TS + 3))
     assert world.chain.balance(world.supplier_did) == 40
     assert row.idle == 0
     assert row.outstanding == 60
@@ -251,13 +265,13 @@ def test_receipt_raises_the_exchange_rate_without_minting_shares():
     assert row.idle == idle_before + 110
     assert row.total_shares == shares_before
     world.supply(market, "110", raw=other, ts=TS + 5)
-    assert row.shares[did_of(other)] < 110
+    assert row.shares[did_of(other)] < 110 * VIRTUAL_SHARES
 
 
-def test_default_reduces_only_that_markets_assets():
+def test_default_of_an_unpaid_session_returns_the_fee():
     world = World()
     world.fund(world.supplier, "80")
-    first = world.open_market(MODEL_A, repay_window_ms=10)
+    first = world.open_market(MODEL_A, repay_window_ms=10, draw_window_ms=10)
     second = world.open_market(MODEL_B)
     world.supply(first, "40")
     world.supply(second, "40")
@@ -267,9 +281,32 @@ def test_default_reduces_only_that_markets_assets():
     other_before = world.book.markets[second["cid"]].assets
     world.book.default(borrowed["cid"], TS + 1 + 10)
     assert world.book.borrows[borrowed["cid"]].state == "defaulted"
-    assert world.book.markets[first["cid"]].assets == assets_before - 40
+    assert world.book.markets[first["cid"]].assets == assets_before
+    assert world.book.markets[first["cid"]].idle == 40
     assert world.book.markets[second["cid"]].assets == other_before
     assert world.book.borrows[borrowed["cid"]].claim["job"] == job["cid"]
+    assert world.book.jobs[job["cid"]].reserved == 0
+
+
+def test_default_of_a_paid_session_is_repaid_from_the_job_escrow():
+    world = World()
+    world.fund(world.supplier, "80")
+    first = world.open_market(MODEL_A, repay_window_ms=10, draw_window_ms=5, charge_bps=1_000)
+    second = world.open_market(MODEL_B)
+    world.supply(first, "40")
+    world.supply(second, "40")
+    job = world.job(budget="44", model=MODEL_A)
+    borrowed = world.borrow(first, job, "40", ts=TS + 1)
+    world.book.pay(borrowed["cid"], request_for("40"), world.miner_did, TS + 2)
+    world.book.window(borrowed["cid"], TS + 3, session_final_at=TS + 3)
+    other_before = world.book.markets[second["cid"]].assets
+    world.book.default(borrowed["cid"], TS + 1 + 10)
+    row = world.book.markets[first["cid"]]
+    assert world.book.borrows[borrowed["cid"]].state == "defaulted"
+    assert row.idle == 44
+    assert row.outstanding == 0
+    assert world.chain.escrow_of(job["cid"]) == 0
+    assert world.book.markets[second["cid"]].assets == other_before
 
 
 def test_refund_restores_fee_without_a_charge():
@@ -285,7 +322,7 @@ def test_refund_restores_fee_without_a_charge():
     assert row.idle == 30
     assert row.outstanding == 0
     assert row.assets == 30
-    assert row.total_shares == 30
+    assert row.total_shares == 30 * VIRTUAL_SHARES
     with pytest.raises(MarketError):
         world.book.apply(
             world.sign(
